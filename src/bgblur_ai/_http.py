@@ -37,7 +37,7 @@ class APIClient:
             headers={
                 "Authorization": f"Bearer {config.api_key}",
                 "Accept": "application/json",
-                "User-Agent": "bgblur-ai-python/0.1.2",
+                "User-Agent": "bgblur-ai-python/0.1.3",
             },
         )
 
