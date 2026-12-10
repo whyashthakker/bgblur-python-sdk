@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import mimetypes
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,7 +15,7 @@ from bgblur_ai.exceptions import (
     RateLimitError,
     ServerError,
 )
-from bgblur_ai.models import ClientConfig, UploadTarget
+from bgblur_ai.models import ClientConfig
 from bgblur_ai.progress import ProgressEvent, ProgressReporter
 
 
@@ -39,7 +37,7 @@ class APIClient:
             headers={
                 "Authorization": f"Bearer {config.api_key}",
                 "Accept": "application/json",
-                "User-Agent": "bgblur-ai-python/0.1.0",
+                "User-Agent": "bgblur-ai-python/0.1.2",
             },
         )
 
@@ -48,44 +46,6 @@ class APIClient:
         if self._owns_client:
             self._client.close()
 
-    def create_upload_target(self, file_path: Path, media_kind: str) -> UploadTarget:
-        """Create a presigned upload target for an image or video."""
-        response = self.request(
-            "POST",
-            f"/api/v2/uploads/{media_kind}",
-            json={
-                "file_name": file_path.name,
-                "file_type": _guess_content_type(file_path, media_kind),
-                "file_size": file_path.stat().st_size,
-            },
-        )
-        payload = self._json(response)
-        upload_url = _extract_nested_value(payload, ("upload_url", "uploadUrl"))
-        media_url = _extract_nested_value(payload, ("media_url", "image_url", "video_url"))
-        if not upload_url or not media_url:
-            raise PrivacyBlurError("Upload target response did not include upload_url and media_url.")
-        return UploadTarget(
-            upload_url=str(upload_url),
-            media_url=str(media_url),
-            media_kind=media_kind,
-            upload_object_url=str(upload_url).split("?", 1)[0],
-        )
-
-    def upload_file(self, file_path: Path, target: UploadTarget) -> str:
-        """Upload a local file to a presigned object-storage URL and return the media URL."""
-        self._progress.emit(ProgressEvent(stage="upload", message=f"Uploading {file_path.name}"))
-        with file_path.open("rb") as handle:
-            response = self.request(
-                "PUT",
-                target.upload_url,
-                content=handle.read(),
-                headers={"Content-Type": _guess_content_type(file_path, target.media_kind)},
-                include_auth=False,
-            )
-        if response.status_code >= 400:
-            self._raise_for_status(response)
-        return target.upload_object_url or target.media_url
-
     def submit_operation(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Submit a public API operation request and return the response payload."""
         response = self.request("POST", endpoint, json=payload)
@@ -93,22 +53,11 @@ class APIClient:
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         """Fetch the latest job status payload."""
-        response = self.request("GET", f"/api/v2/jobs/{job_id}")
+        response = self.request("GET", f"/api/v1/jobs/{job_id}")
         return self._json(response)
 
-    def download_file(self, url: str, destination: Path) -> Path:
-        """Download a processed file to the destination path."""
-        self._progress.emit(ProgressEvent(stage="download", message=f"Saving to {destination}"))
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        response = self.request("GET", url, stream=True, include_auth=False)
-        try:
-            self._raise_for_status(response)
-            with destination.open("wb") as handle:
-                for chunk in response.iter_bytes():
-                    handle.write(chunk)
-        finally:
-            response.close()
-        return destination
+    def request_json(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        return self._json(self.request(method, url, **kwargs))
 
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """Send an HTTP request with bounded retries for transient failures."""

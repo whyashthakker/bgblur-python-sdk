@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 
@@ -21,7 +20,7 @@ class ClientConfig:
     """Configuration for the PrivacyBlur client."""
 
     api_key: str
-    base_url: str = "https://www.bgblur.com"
+    base_url: str = "https://api.bgblur.com"
     timeout: float = 300.0
     poll_interval: float = 2.0
     max_poll_time: float = 1800.0
@@ -38,14 +37,3 @@ class JobResult:
     raw_response: dict[str, Any]
 
 
-@dataclass(slots=True)
-class UploadTarget:
-    """Represents a presigned upload target returned by the public API."""
-
-    upload_url: str
-    media_url: str
-    media_kind: str
-    upload_object_url: str | None = None
-
-
-PathLike = str | Path

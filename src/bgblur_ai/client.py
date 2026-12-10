@@ -1,294 +1,153 @@
-"""Public client for the bgblur_ai SDK."""
-
+"""Server-side clients for the BGBlur public API."""
 from __future__ import annotations
 
 import time
-from pathlib import Path
-from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from bgblur_ai._http import APIClient, _extract_nested_value
 from bgblur_ai.exceptions import PrivacyBlurError
-from bgblur_ai.models import ClientConfig, JobResult, PathLike, RetryConfig
-from bgblur_ai.progress import (
-    NullProgressReporter,
-    ProgressEvent,
-    ProgressReporter,
-    StdoutProgressReporter,
-)
+from bgblur_ai.models import ClientConfig, JobResult, RetryConfig
+from bgblur_ai.progress import NullProgressReporter, ProgressEvent, ProgressReporter, StdoutProgressReporter
 
 
 class PrivacyBlur:
-    """Synchronous SDK client for the PrivacyBlur/BGBlur API."""
+    """Shared synchronous BGBlur API client. Pass hosted HTTPS media URLs."""
 
-    def __init__(
-        self,
-        api_key: str,
-        *,
-        base_url: str = "https://www.bgblur.com",
-        timeout: float = 300.0,
-        poll_interval: float = 2.0,
-        max_poll_time: float = 1800.0,
-        max_retries: int = 3,
-        progress: bool = False,
-        progress_reporter: ProgressReporter | None = None,
-        http_client: httpx.Client | None = None,
-    ) -> None:
-        """
-        Create a new SDK client.
-
-        Args:
-            api_key: Bearer token used to authenticate requests.
-            base_url: Base URL for the PrivacyBlur API.
-            timeout: Per-request timeout in seconds.
-            poll_interval: Seconds between job status polls.
-            max_poll_time: Maximum total wait time for a job.
-            max_retries: Number of retry attempts for transient HTTP failures.
-            progress: If True, emit simple stdout progress messages.
-            progress_reporter: Custom progress reporter implementation.
-            http_client: Optional injected ``httpx.Client`` for testing or advanced use.
-        """
+    def __init__(self, api_key: str, *, base_url: str = "https://api.bgblur.com", timeout: float = 300.0,
+                 poll_interval: float = 2.0, max_poll_time: float = 1800.0, max_retries: int = 3,
+                 webhook: dict[str, str] | None = None, webhook_url: str | None = None,
+                 webhook_secret: str | None = None, progress: bool = False,
+                 progress_reporter: ProgressReporter | None = None, http_client: httpx.Client | None = None) -> None:
         if not api_key.strip():
             raise ValueError("api_key must not be empty.")
-
-        reporter = progress_reporter
-        if reporter is None:
-            reporter = StdoutProgressReporter() if progress else NullProgressReporter()
-
-        self._config = ClientConfig(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-            poll_interval=poll_interval,
-            max_poll_time=max_poll_time,
-            retry=RetryConfig(max_attempts=max_retries),
-        )
-        self._progress = reporter
-        self._api = APIClient(self._config, progress=reporter, http_client=http_client)
+        self._config = ClientConfig(api_key=api_key, base_url=base_url, timeout=timeout,
+                                    poll_interval=poll_interval, max_poll_time=max_poll_time,
+                                    retry=RetryConfig(max_attempts=max_retries))
+        self._progress = progress_reporter or (StdoutProgressReporter() if progress else NullProgressReporter())
+        self._api = APIClient(self._config, progress=self._progress, http_client=http_client)
+        self._webhook = webhook or ({"url": webhook_url, "secret": webhook_secret}
+                                    if webhook_url or webhook_secret else None)
+        if self._webhook:
+            self._validate_webhook(self._webhook)
 
     def close(self) -> None:
-        """Close the underlying HTTP client."""
         self._api.close()
 
-    def __enter__(self) -> "PrivacyBlur":
-        return self
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb): self.close()
 
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self.close()
+    @staticmethod
+    def _https(url: str, name: str = "image_url") -> str:
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError(f"{name} must be an HTTPS URL.")
+        return url
 
-    def face_blur(self, *, input: PathLike, output: PathLike, blur_type: str = "gaussian") -> Path:
-        """Blur faces in an image or video."""
-        return self._process(
-            operation="face_blur",
-            input=input,
-            output=output,
-            options={"blur_type": blur_type},
-        )
+    @classmethod
+    def _validate_webhook(cls, webhook: dict[str, str]) -> None:
+        cls._https(webhook.get("url"), "webhook url")
+        secret = webhook.get("secret")
+        if not isinstance(secret, str) or not 16 <= len(secret) <= 512:
+            raise ValueError("webhook secret must be 16 to 512 characters.")
 
-    def face_anonymize(self, *, input: PathLike, output: PathLike) -> Path:
-        """Anonymize faces in an image or video."""
-        return self._process(
-            operation="face_anonymize",
-            input=input,
-            output=output,
-            options={},
-        )
+    def _payload(self, payload: dict[str, Any], webhook: dict[str, str] | None = None) -> dict[str, Any]:
+        hook = webhook or self._webhook
+        if not hook:
+            return payload
+        self._validate_webhook(hook)
+        return {**payload, "webhook_url": hook["url"], "webhook_secret": hook["secret"]}
 
-    def license_plate_blur(self, *, input: PathLike, output: PathLike) -> Path:
-        """Blur detected license plates in an image or video."""
-        return self._process(
-            operation="license_plate_blur",
-            input=input,
-            output=output,
-            options={},
-        )
-
-    def blur_anything(self, *, input: PathLike, prompt: str, output: PathLike) -> Path:
-        """Blur objects matching a text prompt."""
-        if not prompt.strip():
-            raise ValueError("prompt must not be empty.")
-
-        return self._process(
-            operation="blur_anything",
-            input=input,
-            output=output,
-            options={"prompt": prompt},
-        )
-
-    def _process(self, *, operation: str, input: PathLike, output: PathLike, options: dict[str, Any]) -> Path:
-        input_path = Path(input).expanduser().resolve()
-        output_path = Path(output).expanduser()
-
-        if not input_path.is_file():
-            raise FileNotFoundError(f"Input file not found: {input_path}")
-
-        media_kind = _detect_media_kind(input_path)
-        if operation == "face_anonymize" and media_kind != "video":
-            raise PrivacyBlurError("face_anonymize is only supported for videos in the current BGBlur API.")
-
-        upload_target = self._api.create_upload_target(input_path, media_kind)
-        media_url = self._api.upload_file(input_path, upload_target)
-        payload = self._submit_public_operation(operation=operation, media_kind=media_kind, media_url=media_url, options=options)
-
-        status = str(_extract_nested_value(payload, ("status",)) or "").lower()
-        output_url = _extract_nested_value(payload, ("output_url", "result.output_url", "result.file_url", "file_url", "url"))
-        job_id = _extract_nested_value(payload, ("job_id", "jobId", "id", "batch_request_id"))
-
-        if output_url:
-            return self._api.download_file(str(output_url), output_path)
-
-        if job_id and status in {"queued", "processing", "pending", "unknown"}:
-            result = self._wait_for_job(str(job_id))
-            return self._api.download_file(result.download_url, output_path)
-
-        raise PrivacyBlurError("Operation did not return an output URL or a pollable job ID.")
-
-    def _submit_public_operation(
-        self,
-        *,
-        operation: str,
-        media_kind: str,
-        media_url: str,
-        options: dict[str, Any],
-    ) -> dict[str, Any]:
-        endpoint, payload = _build_public_api_request(
-            operation=operation,
-            media_kind=media_kind,
-            media_url=media_url,
-            options=options,
-        )
-        self._progress.emit(ProgressEvent(stage="submit", message=f"Submitting {operation} request"))
+    def _image(self, endpoint: str, image_url: str, *, blur_strength: float = .7,
+               pixelated: bool = False, webhook: dict[str, str] | None = None, **extra: Any) -> dict[str, Any]:
+        self._https(image_url)
+        payload = self._payload({"image_url": image_url, "blur_strength": blur_strength,
+                                 "pixelated": pixelated, **extra}, webhook)
+        self._progress.emit(ProgressEvent(stage="submit", message=f"Submitting {endpoint.rsplit('/', 1)[-1]}"))
         return self._api.submit_operation(endpoint, payload)
 
-    def _wait_for_job(self, job_id: str) -> JobResult:
-        start = time.monotonic()
+    def _video(self, endpoint: str, video_url: str, *, blur_strength: float = .7,
+               pixelated: bool = False, webhook: dict[str, str] | None = None, **extra: Any) -> dict[str, Any]:
+        self._https(video_url, "video_url")
+        payload = self._payload({"video_url": video_url, "blur_strength": blur_strength,
+                                 "pixelated": pixelated, **extra}, webhook)
+        self._progress.emit(ProgressEvent(stage="submit", message=f"Submitting {endpoint.rsplit('/', 1)[-1]}"))
+        return self._api.submit_operation(endpoint, payload)
 
+    def get_job_status(self, job_id: str) -> dict[str, Any]:
+        return self._api.get_job(job_id)
+
+    def get_credits(self) -> dict[str, Any]: return self._api.request_json("GET", "/api/v1/me/credits")
+    def get_account(self) -> dict[str, Any]: return self._api.request_json("GET", "/api/v1/me")
+    def get_features(self) -> dict[str, Any]: return self._api.request_json("GET", "/api/v1/features")
+
+    def wait_for_job(self, job_id: str) -> JobResult:
+        started = time.monotonic()
         while True:
-            payload = self._api.get_job(job_id)
-            status = str(_extract_nested_value(payload, ("status", "job.status")) or "").lower()
-            self._progress.emit(ProgressEvent(stage="process", message=f"Job {job_id} status: {status or 'unknown'}"))
-
+            payload = self.get_job_status(job_id)
+            status = str(_extract_nested_value(payload, ("status", "job.status")) or "unknown").lower()
+            self._progress.emit(ProgressEvent(stage="process", message=f"Job {job_id} status: {status}"))
             if status in {"completed", "succeeded", "success"}:
-                download_url = _extract_nested_value(
-                    payload,
-                    (
-                        "output_url",
-                        "download_url",
-                        "result.output_url",
-                        "result.file_url",
-                        "result.url",
-                        "output.url",
-                    ),
-                )
-                if not download_url:
-                    raise PrivacyBlurError("Completed job response did not include a download URL.")
-                return JobResult(
-                    job_id=job_id,
-                    status=status,
-                    download_url=str(download_url),
-                    raw_response=payload,
-                )
-
+                output = _extract_nested_value(payload, ("output_url", "download_url", "result.output_url", "result.url"))
+                return JobResult(job_id, status, str(output or ""), payload)
             if status in {"failed", "error", "cancelled", "canceled"}:
-                message = _extract_nested_value(payload, ("message", "error", "detail", "result.error"))
-                raise PrivacyBlurError(f"Remote job failed: {message or 'unknown error'}")
-
-            elapsed = time.monotonic() - start
+                raise PrivacyBlurError(f"Remote job failed: {_extract_nested_value(payload, ('message','error','detail')) or 'unknown error'}")
+            elapsed = time.monotonic() - started
             if elapsed > self._config.max_poll_time:
-                raise PrivacyBlurError(
-                    f"Timed out waiting for job {job_id} after {self._config.max_poll_time} seconds."
-                )
-
+                raise PrivacyBlurError(f"Timed out waiting for job {job_id} after {elapsed:.1f} seconds.")
             time.sleep(self._config.poll_interval)
 
-
-def _detect_media_kind(input_path: Path) -> str:
-    image_suffixes = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
-    video_suffixes = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
-    suffix = input_path.suffix.lower()
-    if suffix in image_suffixes:
-        return "image"
-    if suffix in video_suffixes:
-        return "video"
-    raise PrivacyBlurError(f"Unsupported media type for file: {input_path.name}")
+    def wait_for_completion(self, submission: dict[str, Any]) -> dict[str, Any] | JobResult:
+        status = str(submission.get("status", "")).lower()
+        job_id = submission.get("job_id") or submission.get("jobId") or submission.get("id")
+        if not job_id or status in {"completed", "succeeded", "success"}:
+            return submission
+        return self.wait_for_job(str(job_id))
 
 
-def _build_public_api_request(
-    *,
-    operation: str,
-    media_kind: str,
-    media_url: str,
-    options: dict[str, Any],
-) -> tuple[str, dict[str, Any]]:
-    pixelated = options.get("blur_type") == "pixelated"
-    blur_strength = 0.7
+class BlurImage(PrivacyBlur):
+    def face_blur_image(self, image_url: str, **options): return self._image("/api/v1/images/face-blur", image_url, **options)
+    def license_plate_blur_image(self, image_url: str, **options): return self._image("/api/v1/images/license-plate-blur", image_url, **options)
+    def face_and_plate_blur_image(self, image_url: str, **options): return self._image("/api/v1/images/face-and-plate-blur", image_url, **options)
+    def blur_anything_image(self, image_url: str, *, prompt: str, **options):
+        if not prompt.strip(): raise ValueError("prompt must not be empty.")
+        return self._image("/api/v1/images/blur-anything", image_url, prompt=prompt, **options)
+    def blur(self, image_url: str, *, target: str = "face", prompt: str | None = None, **options):
+        targets = {"face": self.face_blur_image, "license-plate": self.license_plate_blur_image,
+                   "both": self.face_and_plate_blur_image}
+        if target == "anything": return self.blur_anything_image(image_url, prompt=prompt or "", **options)
+        if target not in targets: raise ValueError("target must be face, license-plate, both, or anything.")
+        return targets[target](image_url, **options)
+    def face_blur_bulk(self, image_urls: list[str], **options): return self._bulk("face-blur", image_urls, **options)
+    def license_plate_blur_bulk(self, image_urls: list[str], **options): return self._bulk("license-plate-blur", image_urls, **options)
+    def face_and_plate_blur_bulk(self, image_urls: list[str], **options): return self._bulk("face-and-license-plate-blur", image_urls, **options)
+    def _bulk(self, target, image_urls, *, blur_strength=.7, pixelated=False):
+        if not 1 <= len(image_urls) <= 22: raise ValueError("image_urls must contain 1 to 22 HTTPS URLs.")
+        for url in image_urls: self._https(url)
+        return self._api.submit_operation(f"/api/v1/images/bulk/{target}", {"image_urls": image_urls, "blur_strength": blur_strength, "pixelated": pixelated})
 
-    if media_kind == "image":
-        if operation == "face_blur":
-            return (
-                "/api/v2/images/face-blur",
-                {
-                    "image_url": media_url,
-                    "blur_strength": blur_strength,
-                    "pixelated": pixelated,
-                },
-            )
-        if operation == "license_plate_blur":
-            return (
-                "/api/v2/images/license-plate-blur",
-                {
-                    "image_url": media_url,
-                    "blur_strength": blur_strength,
-                    "pixelated": pixelated,
-                },
-            )
-        if operation == "blur_anything":
-            return (
-                "/api/v2/images/blur-anything",
-                {
-                    "image_url": media_url,
-                    "prompt": options["prompt"],
-                    "blur_strength": blur_strength,
-                    "pixelated": pixelated,
-                },
-            )
-        raise PrivacyBlurError(f"Unsupported image operation: {operation}")
 
-    if operation == "face_blur":
-        return (
-            "/api/v2/videos/face-blur",
-            {
-                "video_url": media_url,
-                "blur_strength": blur_strength,
-                "pixelated": pixelated,
-            },
-        )
-    if operation == "license_plate_blur":
-        return (
-            "/api/v2/videos/license-plate-blur",
-            {
-                "video_url": media_url,
-                "blur_strength": blur_strength,
-                "pixelated": pixelated,
-            },
-        )
-    if operation == "blur_anything":
-        return (
-            "/api/v2/videos/blur-anything",
-            {
-                "video_url": media_url,
-                "prompt": options["prompt"],
-                "blur_strength": blur_strength,
-                "pixelated": pixelated,
-            },
-        )
-    if operation == "face_anonymize":
-        return (
-            "/api/v2/videos/face-anonymization",
-            {
-                "video_url": media_url,
-            },
-        )
-    raise PrivacyBlurError(f"Unsupported video operation: {operation}")
+class BlurVideo(PrivacyBlur):
+    def face_blur_video(self, video_url: str, **options): return self._video("/api/v1/videos/face-blur", video_url, **options)
+    def license_plate_blur_video(self, video_url: str, **options): return self._video("/api/v1/videos/license-plate-blur", video_url, **options)
+    def face_anonymize_video(self, video_url: str, *, webhook=None):
+        self._https(video_url, "video_url")
+        return self._api.submit_operation("/api/v1/videos/face-anonymization", self._payload({"video_url": video_url}, webhook))
+    def blur_anything_video(self, video_url: str, *, prompt: str, **options):
+        if not prompt.strip(): raise ValueError("prompt must not be empty.")
+        return self._video("/api/v1/videos/blur-anything", video_url, prompt=prompt, **options)
+    def blur(self, video_url: str, *, target="face", prompt=None, **options):
+        methods = {"face": self.face_blur_video, "license-plate": self.license_plate_blur_video}
+        if target == "anything": return self.blur_anything_video(video_url, prompt=prompt or "", **options)
+        if target not in methods: raise ValueError("video target must be face, license-plate, or anything.")
+        return methods[target](video_url, **options)
+
+
+class BackgroundRemover(PrivacyBlur):
+    def remove(self, image_url: str, *, background_color: str | None = None, output_transparent: bool = True,
+               webhook: dict[str, str] | None = None) -> dict[str, Any]:
+        self._https(image_url)
+        payload: dict[str, Any] = {"image_url": image_url, "output_transparent": output_transparent}
+        if background_color is not None: payload["background_color"] = background_color
+        return self._api.submit_operation("/api/v1/images/remove-background", self._payload(payload, webhook))

@@ -1,7 +1,6 @@
 """Public package exports for the bgblur_ai SDK."""
 
-from bgblur_ai.client import PrivacyBlur
-from bgblur_ai.dataset import DatasetProcessor, DatasetProcessReport
+from bgblur_ai.client import BackgroundRemover, BlurImage, BlurVideo, PrivacyBlur
 from bgblur_ai.exceptions import (
     AuthenticationError,
     InsufficientCreditsError,
@@ -12,8 +11,9 @@ from bgblur_ai.exceptions import (
 
 __all__ = [
     "AuthenticationError",
-    "DatasetProcessReport",
-    "DatasetProcessor",
+    "BackgroundRemover",
+    "BlurImage",
+    "BlurVideo",
     "InsufficientCreditsError",
     "PrivacyBlur",
     "PrivacyBlurError",

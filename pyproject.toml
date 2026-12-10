@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "bgblur-ai"
 version = "0.1.2"
-description = "Python SDK for the BGBlur API."
+description = "Server-side Python SDK for the BGBlur API."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -22,9 +22,6 @@ dependencies = [
 dev = [
   "pytest>=8.0",
 ]
-
-[project.scripts]
-bgblur-ai = "bgblur_ai.cli:main"
 
 [tool.hatch.build]
 exclude = [
